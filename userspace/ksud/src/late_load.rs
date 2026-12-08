@@ -1,7 +1,6 @@
 use anyhow::{Context, Result};
 use log::{info, warn};
-use rustix::cstr;
-use std::process::Command;
+use std::ffi::CString;
 
 use crate::module::{handle_updated_modules, prune_modules};
 use crate::{assets, defs, init_event, metamodule, restorecon, utils};
@@ -36,7 +35,6 @@ fn dump_process_info(label: &str) {
 }
 
 pub fn run(package_name: &String, kmi: Option<String>, allow_shell: bool) -> Result<()> {
-    utils::daemonize(false)?;
     info!("late-load command triggered!");
     dump_process_info("late-load start");
 
@@ -60,12 +58,17 @@ pub fn run(package_name: &String, kmi: Option<String>, allow_shell: bool) -> Res
         // 4. Load kernelsu.ko from memory with manual relocation
         info!("Loading kernelsu.ko for KMI {kmi}...");
         // bundled flag is meaningless in jailbreak mode since we can't flash boot to update it.
-        let params = if allow_shell {
-            cstr!("allow_shell=1")
+        let manager_appid = rustix::fs::stat(format!("/data/data/{package_name}"))
+            .with_context(|| format!("Failed to resolve manager app id for {package_name}"))?
+            .st_uid
+            % 100_000;
+        let params = CString::new(if allow_shell {
+            format!("manager_appid={manager_appid} allow_shell=1")
         } else {
-            cstr!("")
-        };
-        ksuinit::load_module(&ko_data, params).context("Failed to load kernelsu.ko")?;
+            format!("manager_appid={manager_appid}")
+        })?;
+        info!("Loading manager app id {manager_appid}");
+        ksuinit::load_module(&ko_data, &params).context("Failed to load kernelsu.ko")?;
         info!("kernelsu.ko loaded successfully!");
         dump_process_info("after load_module");
     }
@@ -130,17 +133,6 @@ pub fn run(package_name: &String, kmi: Option<String>, allow_shell: bool) -> Res
 
     // 13. Execute boot-completed stage scripts (non-blocking)
     init_event::run_stage("boot-completed", false);
-
-    // 14. Restart Manager so it gets a fresh ksu fd from the newly loaded kernel module
-    info!("Restarting KernelSU Next Manager {package_name}...");
-    let _ = Command::new("am").args(["force-stop", package_name]).status();
-    let _ = Command::new("am")
-        .args([
-            "start",
-            "-n",
-            &format!("{package_name}/com.rifsxd.ksunext.ui.MainActivity"),
-        ])
-        .status();
 
     Ok(())
 }
